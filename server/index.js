@@ -235,15 +235,15 @@ app.get('/api/active_players', async (req, res) => {
 
     try {
         // Fetch user_id for all characters that have an active activity
+        // We query character_activity directly, then get user_id from characters_v2
         const { data, error } = await supabase
-            .from('characters')
-            .select('user_id')
-            .not('current_activity', 'is', null);
+            .from('character_activity')
+            .select('character_id, characters_v2!inner(user_id)');
 
         if (error) throw error;
 
         // Count unique user_ids to get "active accounts"
-        const uniqueUsers = new Set((data || []).map(c => c.user_id)).size;
+        const uniqueUsers = new Set((data || []).map(row => row.characters_v2?.user_id)).size;
 
         res.json({ count: uniqueUsers });
     } catch (err) {
@@ -435,7 +435,7 @@ io.on('connection', (socket) => {
                 // We need to update both the column AND the state if name is stored there (it's not usually, but good to check)
 
                 const { error } = await supabase
-                    .from('characters')
+                    .from('characters_v2')
                     .update({ name: safeName })
                     .eq('id', char.id);
 
@@ -753,7 +753,7 @@ io.on('connection', (socket) => {
                 .from('dungeon_history')
                 .select('*')
                 .eq('character_id', charId)
-                .order('occurred_at', { ascending: false })
+                .order('created_at', { ascending: false })
             if (error) throw error;
             socket.emit('dungeon_history_update', data);
         } catch (err) {
@@ -855,7 +855,8 @@ io.on('connection', (socket) => {
                 .from('messages')
                 .insert({
                     user_id: socket.user.id,
-                    sender_name: char.name,
+                    character_id: char.id,
+                    character_name: char.name,
                     content: content
                 })
                 .select()
@@ -872,7 +873,7 @@ io.on('connection', (socket) => {
     socket.on('trade_search_player', async ({ nickname }) => {
         try {
             const { data, error } = await supabase
-                .from('characters')
+                .from('characters_v2')
                 .select('id, name, state')
                 .ilike('name', `%${nickname}%`)
                 .limit(10);
@@ -931,7 +932,7 @@ io.on('connection', (socket) => {
             const enriched = await Promise.all((data || []).map(async (trade) => {
                 const partnerId = trade.sender_id === charId ? trade.receiver_id : trade.sender_id;
                 const { data: partnerData } = await supabase
-                    .from('characters')
+                    .from('characters_v2')
                     .select('name')
                     .eq('id', partnerId)
                     .single();
@@ -1271,6 +1272,7 @@ setInterval(async () => {
 }, 1000);
 
 // --- Background Maintenance (10 mins) ---
+/*
 setInterval(async () => {
     try {
         await gameManager.runMaintenance();
@@ -1278,6 +1280,7 @@ setInterval(async () => {
         console.error('[MAINTENANCE-LOOP] Error:', err);
     }
 }, 600000);
+*/
 
 // --- Background Sync (15s) ---
 setInterval(async () => {
@@ -1304,9 +1307,11 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 // Run once on startup
+/*
 setTimeout(() => {
     gameManager.runMaintenance();
 }, 5000);
+*/
 
 httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT} (0.0.0.0)`);

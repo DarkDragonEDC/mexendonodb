@@ -37,7 +37,7 @@ export class AdminManager {
 
         // Search for character by name (case-insensitive)
         const { data, error } = await this.gameManager.supabase
-            .from('characters')
+            .from('characters_v2')
             .select('*')
             .ilike('name', targetName)
             .maybeSingle();

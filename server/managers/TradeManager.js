@@ -7,7 +7,7 @@ export class TradeManager {
     async createTrade(sender, receiverName) {
         // Resolve receiver
         const { data: receiverData, error: searchError } = await this.supabase
-            .from('characters')
+            .from('characters_v2')
             .select('*')
             .ilike('name', receiverName)
             .maybeSingle();

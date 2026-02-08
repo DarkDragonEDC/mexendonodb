@@ -678,7 +678,7 @@ const CombatPanel = ({ socket, gameState, isMobile, onShowHistory }) => {
                                     }}>
                                     <Skull size={isMobile ? 25 : 50} color="#ff4444" />
                                 </motion.div>
-                                <div style={{ fontSize: isMobile ? '0.6rem' : '0.9rem', fontWeight: '900', color: 'var(--text-main)' }}>{combat.mobName.toUpperCase()}</div>
+                                <div style={{ fontSize: isMobile ? '0.6rem' : '0.9rem', fontWeight: '900', color: 'var(--text-main)' }}>{(combat.mobName || 'Enemy').toUpperCase()}</div>
                                 <div style={{ fontSize: isMobile ? '0.9rem' : '1.3rem', fontWeight: '900', color: '#ff4444', marginTop: '2px' }}>
                                     <AnimatedCounter value={combat.mobHealth} maxValue={combat.mobMaxHealth} triggerKey={combat.kills} /> HP
                                 </div>

@@ -209,7 +209,10 @@ export class InventoryManager {
         const amount = Number(item.amount) || 1;
         // Fix: Use full ID to preserve quality
         const returnId = item.id;
-        this.addItemToInventory(char, returnId, amount);
+        const added = this.addItemToInventory(char, returnId, amount);
+        if (!added) {
+            throw new Error("Inventory Full");
+        }
 
         delete state.equipment[slotName];
 

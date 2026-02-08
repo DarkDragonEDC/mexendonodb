@@ -74,7 +74,7 @@ const ProfilePanel = ({ gameState, session, socket, onShowInfo, isMobile, onOpen
     const charStats = state.stats || { str: 0, agi: 0, int: 0 };
 
     const calculatedStats = useMemo(() => {
-        // Base stats iniciam em 0
+        // Base stats start at 0
         let str = 0;
         let agi = 0;
         let int = 0;
@@ -104,7 +104,7 @@ const ProfilePanel = ({ gameState, session, socket, onShowInfo, isMobile, onOpen
         int += getLvl('DISTILLATION');
         int += getLvl('ALCHEMY');
 
-        // Apply Multipliers & Cap
+        // Apply Multipliers & Cap (Max 100)
         str = Math.min(100, str * 0.2);
         agi = Math.min(100, agi * 0.2);
         int = Math.min(100, int * (1 / 6));
@@ -127,10 +127,29 @@ const ProfilePanel = ({ gameState, session, socket, onShowInfo, isMobile, onOpen
 
     const stats = useMemo(() => {
         // Fallback para cálculo local (útil para updates otimistas antes do servidor responder)
-        const gearDamage = Object.values(equipment).reduce((acc, item) => acc + (item?.stats?.damage || 0), 0);
-        const gearDefense = Object.values(equipment).reduce((acc, item) => acc + (item?.stats?.defense || 0), 0);
-        const gearHP = Object.values(equipment).reduce((acc, item) => acc + (item?.stats?.hp || 0), 0);
-        const gearDmgBonus = Object.values(equipment).reduce((acc, item) => acc + (item?.stats?.dmgBonus || 0), 0);
+        const gearDamage = Object.values(equipment).reduce((acc, item) => {
+            if (!item) return acc;
+            const fresh = resolveItem(item.id || item.item_id);
+            return acc + (fresh?.stats?.damage || item?.stats?.damage || 0);
+        }, 0);
+
+        const gearDefense = Object.values(equipment).reduce((acc, item) => {
+            if (!item) return acc;
+            const fresh = resolveItem(item.id || item.item_id);
+            return acc + (fresh?.stats?.defense || item?.stats?.defense || 0);
+        }, 0);
+
+        const gearHP = Object.values(equipment).reduce((acc, item) => {
+            if (!item) return acc;
+            const fresh = resolveItem(item.id || item.item_id);
+            return acc + (fresh?.stats?.hp || item?.stats?.hp || 0);
+        }, 0);
+
+        const gearDmgBonus = Object.values(equipment).reduce((acc, item) => {
+            if (!item) return acc;
+            const fresh = resolveItem(item.id || item.item_id);
+            return acc + (fresh?.stats?.dmgBonus || item?.stats?.dmgBonus || 0);
+        }, 0);
 
         // Resolve Weapon Speed
         const weapon = equipment.mainHand;

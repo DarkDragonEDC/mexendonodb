@@ -101,7 +101,10 @@ const RankingPanel = ({ gameState, isMobile, socket }) => {
             let subValue = 0;
             let label = 'LEVEL';
 
-            if (subCategory === 'SILVER') {
+            if (subCategory === 'LEVEL' && char.totalLevel) {
+                value = char.totalLevel;
+                label = 'TOTAL LEVEL';
+            } else if (subCategory === 'SILVER') {
                 value = state.silver || 0;
                 label = 'SILVER';
             } else if (subCategory === 'LEVEL') {

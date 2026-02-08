@@ -42,11 +42,19 @@ const ChatWidget = ({ socket, user, characterName, isMobile }) => {
             socket.emit('get_chat_history');
 
             socket.on('chat_history', (history) => {
-                setMessages(history);
+                const normalized = history.map(msg => ({
+                    ...msg,
+                    sender_name: msg.sender_name || msg.character_name || 'Unknown'
+                }));
+                setMessages(normalized);
             });
 
             socket.on('new_message', (msg) => {
-                setMessages(prev => [...prev, msg]);
+                const normalized = {
+                    ...msg,
+                    sender_name: msg.sender_name || msg.character_name || 'Unknown'
+                };
+                setMessages(prev => [...prev, normalized]);
                 if (!isOpenRef.current) {
                     setUnreadCount(prev => prev + 1);
                 }

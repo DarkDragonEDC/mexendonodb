@@ -436,21 +436,21 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
                                                 display: 'flex',
                                                 alignItems: 'center',
                                                 justifyContent: 'center',
-                                                border: `1px solid ${resolveItem(l.item_id)?.rarityColor || l.item_data.rarityColor || 'var(--border)'}`,
+                                                border: `1px solid ${resolveItem(l.item_id)?.rarityColor || l.item_data?.rarityColor || 'var(--border)'}`,
                                                 flexShrink: 0,
                                                 position: 'relative',
                                                 overflow: 'hidden'
                                             }}>
-                                                {l.item_data.icon ? (
-                                                    <img src={l.item_data.icon} alt={l.item_data.name} style={{ width: '130%', height: '130%', objectFit: 'contain', opacity: 1.0 }} />
+                                                {l.item_data?.icon ? (
+                                                    <img src={l.item_data.icon} alt={l.item_data?.name} style={{ width: '130%', height: '130%', objectFit: 'contain', opacity: 1.0 }} />
                                                 ) : (
-                                                    <span style={{ fontSize: '1rem', fontWeight: 'bold', color: '#666' }}>T{l.item_data.tier}</span>
+                                                    <span style={{ fontSize: '1rem', fontWeight: 'bold', color: '#666' }}>T{l.item_data?.tier || '?'}</span>
                                                 )}
                                                 <div style={{ position: 'absolute', top: 2, left: 2, fontSize: '0.6rem', fontWeight: '900', color: 'var(--text-main)', textShadow: '0 0 4px rgba(0,0,0,0.8)' }}>
-                                                    T{l.item_data.tier}
+                                                    T{l.item_data?.tier || '?'}
                                                 </div>
                                                 {/* Rune Stars */}
-                                                {(l.item_data.stars > 0) && (
+                                                {(l.item_data?.stars > 0) && (
                                                     <div style={{
                                                         position: 'absolute',
                                                         bottom: '-2px',
@@ -463,7 +463,7 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
                                                         borderRadius: '4px',
                                                         whiteSpace: 'nowrap'
                                                     }}>
-                                                        {Array.from({ length: l.item_data.stars }).map((_, i) => (
+                                                        {Array.from({ length: l.item_data?.stars || 0 }).map((_, i) => (
                                                             <Star key={i} size={6} fill="#FFD700" color="#FFD700" />
                                                         ))}
                                                     </div>
@@ -472,7 +472,7 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
 
                                             <div style={{ flex: '2 1 0%', minWidth: '150px' }}>
                                                 <div style={{ fontWeight: 'bold', fontSize: '0.95rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                                                    <span>{resolveItem(l.item_id)?.name || l.item_data.name}</span>
+                                                    <span>{resolveItem(l.item_id)?.name || l.item_data?.name || 'Unknown'}</span>
                                                     <button onClick={() => onShowInfo(l.item_data)} style={{ background: 'none', border: 'none', padding: '0', color: 'var(--text-dim)', cursor: 'pointer', display: 'flex' }}>
                                                         <Info size={14} />
                                                     </button>
@@ -751,21 +751,21 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
                                                     display: 'flex',
                                                     alignItems: 'center',
                                                     justifyContent: 'center',
-                                                    border: `1px solid ${l.item_data.rarityColor || 'var(--border)'}`,
+                                                    border: `1px solid ${l.item_data?.rarityColor || 'var(--border)'}`,
                                                     flexShrink: 0,
                                                     position: 'relative',
                                                     overflow: 'hidden'
                                                 }}>
-                                                    {l.item_data.icon ? (
-                                                        <img src={l.item_data.icon} alt={l.item_data.name} style={{ width: '130%', height: '130%', objectFit: 'contain', opacity: 1.0 }} />
+                                                    {l.item_data?.icon ? (
+                                                        <img src={l.item_data.icon} alt={l.item_data?.name} style={{ width: '130%', height: '130%', objectFit: 'contain', opacity: 1.0 }} />
                                                     ) : (
-                                                        <span style={{ fontSize: '1rem', fontWeight: 'bold', color: '#666' }}>T{l.item_data.tier}</span>
+                                                        <span style={{ fontSize: '1rem', fontWeight: 'bold', color: '#666' }}>T{l.item_data?.tier || '?'}</span>
                                                     )}
                                                     <div style={{ position: 'absolute', top: 2, left: 2, fontSize: '0.6rem', fontWeight: '900', color: 'var(--text-main)', textShadow: '0 0 4px rgba(0,0,0,0.8)' }}>
-                                                        T{l.item_data.tier}
+                                                        T{l.item_data?.tier || '?'}
                                                     </div>
                                                     {/* Rune Stars */}
-                                                    {(l.item_data.stars > 0) && (
+                                                    {(l.item_data?.stars > 0) && (
                                                         <div style={{
                                                             position: 'absolute',
                                                             bottom: '-2px',
@@ -778,7 +778,7 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
                                                             borderRadius: '4px',
                                                             whiteSpace: 'nowrap'
                                                         }}>
-                                                            {Array.from({ length: l.item_data.stars }).map((_, i) => (
+                                                            {Array.from({ length: l.item_data?.stars || 0 }).map((_, i) => (
                                                                 <Star key={i} size={6} fill="#FFD700" color="#FFD700" />
                                                             ))}
                                                         </div>
@@ -787,7 +787,7 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
 
                                                 <div style={{ flex: '2 1 0%', minWidth: '150px' }}>
                                                     <div style={{ fontWeight: 'bold', fontSize: '0.95rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                                                        <span>{l.item_data.qualityName && l.item_data.qualityName !== 'Normal' ? `${l.item_data.qualityName} ` : ''}{resolveItem(l.item_id)?.name || l.item_data.name}</span>
+                                                        <span>{l.item_data?.qualityName && l.item_data?.qualityName !== 'Normal' ? `${l.item_data.qualityName} ` : ''}{resolveItem(l.item_id)?.name || l.item_data?.name || 'Unknown'}</span>
                                                     </div>
                                                     <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '2px', display: 'flex', gap: '15px' }}>
                                                         <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -1105,7 +1105,7 @@ const MarketPanel = ({ socket, gameState, silver = 0, onShowInfo, onListOnMarket
                                 boxShadow: '0 8px 32px rgba(0,0,0,0.5)'
                             }}>
                                 <h3 style={{ margin: '0 0 4px 0', fontSize: '1.2rem', color: '#fff' }}>
-                                    Buy {buyModal.listing.item_data.qualityName && buyModal.listing.item_data.qualityName !== 'Normal' ? `${buyModal.listing.item_data.qualityName} ` : ''}{buyModal.listing.item_data.name}
+                                    Buy {buyModal.listing.item_data?.qualityName && buyModal.listing.item_data?.qualityName !== 'Normal' ? `${buyModal.listing.item_data.qualityName} ` : ''}{buyModal.listing.item_data?.name || 'Unknown Item'}
                                 </h3>
                                 <p style={{ margin: '0 0 20px 0', color: 'var(--text-dim)', fontSize: '0.9rem' }}>
                                     Price per unit: <span style={{ color: 'var(--accent)' }}>

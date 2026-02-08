@@ -9,14 +9,21 @@ export const characterRoutes = (gameManager) => {
     // List Characters
     router.get('/', async (req, res) => {
         try {
-            const { data, error } = await supabase
-                .from('characters')
-                .select('*')
+            // 1. Get IDs from new table
+            const { data: chars, error } = await supabase
+                .from('characters_v2')
+                .select('id')
                 .eq('user_id', req.user.id)
                 .order('created_at', { ascending: true });
 
             if (error) throw error;
-            res.json(data);
+
+            // 2. Load full data for each (to get state structure expected by frontend)
+            const fullCharacters = await Promise.all(
+                chars.map(c => gameManager.getCharacter(req.user.id, c.id))
+            );
+
+            res.json(fullCharacters.filter(Boolean));
         } catch (err) {
             console.error('Error fetching characters:', err);
             res.status(500).json({ error: err.message });

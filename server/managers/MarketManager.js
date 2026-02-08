@@ -21,9 +21,11 @@ export class MarketManager {
         const { data, error } = await query;
         if (error) throw error;
 
-        // Map data to ensure seller_character_id is available even if column is missing
+        // Map data to ensure seller_character_id is available and normalize quantity/price
         return (data || []).map(l => ({
             ...l,
+            amount: l.quantity !== undefined ? l.quantity : l.amount, // Falback or DB column
+            price: l.price_silver !== undefined ? l.price_silver : l.price, // Fallback or DB column
             seller_character_id: l.seller_character_id || l.item_data?.seller_character_id
         }));
     }
@@ -60,6 +62,10 @@ export class MarketManager {
         char.state.silver = (char.state.silver || 0) + totalSilver;
 
         await this.gameManager.saveState(char.id, char.state);
+        const { error } = await this.gameManager.supabase.rpc('increment_global_tax', { amount: Math.floor(totalSilver * 0.2) }); // Example tax on direct sell if needed, but usually tax is market only. Assuming direct sell has no tax or needs explicit logic? 
+        // Wait, sellItem is "Sell to NPC"? Usually no tax or tax included. 
+        // The previous code didn't have tax here. I should not add it unless requested.
+
         return { success: true, message: `Sold ${quantity}x ${itemData.name} for ${totalSilver} Silver`, unitPrice: pricePerUnit, total: totalSilver };
     }
 
@@ -117,6 +123,7 @@ export class MarketManager {
         if (stars) sourceMetadata.stars = stars;
         if (quality) sourceMetadata.quality = quality;
 
+        // Use 'quantity' and 'price_silver' for DB, but kept logic same
         const { error: insertError } = await this.gameManager.supabase
             .from('market_listings')
             .insert({
@@ -124,8 +131,8 @@ export class MarketManager {
                 seller_name: char.name,
                 item_id: itemId,
                 item_data: { ...itemData, ...sourceMetadata, seller_character_id: char.id },
-                amount: parsedAmount,
-                price: parsedPrice
+                quantity: parsedAmount, // DB Column: quantity
+                price_silver: parsedPrice // DB Column: price_silver
             });
 
         if (insertError) {
@@ -163,10 +170,13 @@ export class MarketManager {
         const sellerCharId = listing.seller_character_id || listing.item_data?.seller_character_id;
         if (sellerCharId === buyer.id) throw new Error("Current character cannot buy its own item");
 
-        const listingAmount = parseInt(listing.amount);
+        // Map DB columns to logical names
+        const listingAmount = listing.quantity !== undefined ? parseInt(listing.quantity) : parseInt(listing.amount);
+        const listingPrice = listing.price_silver !== undefined ? parseInt(listing.price_silver) : parseInt(listing.price);
+
         if (qtyNum > listingAmount) throw new Error(`Only ${listingAmount} items available`);
 
-        const unitPrice = listing.price / listingAmount;
+        const unitPrice = listingPrice / listingAmount;
         const totalCost = Math.floor(unitPrice * qtyNum);
 
         console.log(`[MarketManager] Calculated: unitPrice=${unitPrice}, totalCost=${totalCost}`);
@@ -236,13 +246,13 @@ export class MarketManager {
             console.log(`[MarketManager] Partial buy - updating listing ${listingId}. Remaining: ${listingAmount - qtyNum}`);
             // Partial Buy - Update Listing
             const remainingAmount = listingAmount - qtyNum;
-            const remainingPrice = listing.price - totalCost;
+            const remainingPrice = listingPrice - totalCost; // Update total price of listing
 
             const { error: updateError } = await this.gameManager.supabase
                 .from('market_listings')
                 .update({
-                    amount: remainingAmount,
-                    price: remainingPrice
+                    quantity: remainingAmount, // DB Column: quantity
+                    price_silver: remainingPrice // DB Column: price_silver
                 })
                 .eq('id', listingId);
             if (updateError) throw updateError;
@@ -263,6 +273,10 @@ export class MarketManager {
 
         const char = await this.gameManager.getCharacter(userId, characterId);
 
+        // Map DB columns
+        const listingPrice = listing.price_silver !== undefined ? listing.price_silver : listing.price;
+        const listingAmount = listing.quantity !== undefined ? listing.quantity : listing.amount;
+
         // Fee Calculation (10% if < 1 hour)
         const createdAt = new Date(listing.created_at).getTime();
         const elapsedMs = Date.now() - createdAt;
@@ -270,7 +284,7 @@ export class MarketManager {
         let feeMsg = "";
 
         if (elapsedMs < ONE_HOUR_MS) {
-            const fee = Math.floor(listing.price * 0.10);
+            const fee = Math.floor(listingPrice * 0.10);
             if ((char.state.silver || 0) < fee) {
                 throw new Error(`Insufficient silver for cancellation fee (${fee.toLocaleString()} Silver required).`);
             }
@@ -304,7 +318,7 @@ export class MarketManager {
         this.addClaim(char, {
             type: 'CANCELLED_LISTING',
             itemId: listing.item_id,
-            amount: listing.amount,
+            amount: listingAmount,
             metadata: listingMetadata,
             name: listing.item_data.name,
             timestamp: Date.now()

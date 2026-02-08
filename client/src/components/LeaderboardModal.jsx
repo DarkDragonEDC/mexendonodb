@@ -14,9 +14,9 @@ const LeaderboardModal = ({ isOpen, onClose, socket, isMobile }) => {
         setLoading(true);
         socket.emit('get_leaderboard', activeTab);
 
-        const handleUpdate = ({ type, data }) => {
-            if (type === activeTab) {
-                setData(data);
+        const handleUpdate = (response) => {
+            if (response.type === activeTab) {
+                setData(response.top100 || []);
                 setLoading(false);
             }
         };
@@ -138,9 +138,10 @@ const LeaderboardModal = ({ isOpen, onClose, socket, isMobile }) => {
                                 ) : (
                                     data.map((char, index) => {
                                         const isTop3 = index < 3;
+                                        // Fallback to skill level/xp if stats missing
                                         const score = activeTab === 'COMBAT'
-                                            ? (char.state?.stats?.totalKills || 0)
-                                            : (char.state?.stats?.dungeonsCleared || 0);
+                                            ? (char.state?.stats?.totalKills || char.state?.skills?.COMBAT?.level || 0)
+                                            : (char.state?.stats?.dungeonsCleared || char.state?.skills?.DUNGEONEERING?.level || 0);
 
                                         return (
                                             <div key={char.id} style={{

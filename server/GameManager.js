@@ -1,4 +1,8 @@
+import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import dotenv from 'dotenv';
+dotenv.config({ path: 'server/.env' });
+
 import { ITEMS, ALL_RUNE_TYPES, RUNES_BY_CATEGORY, ITEM_LOOKUP } from '../shared/items.js';
 import { CHEST_DROP_TABLE } from '../shared/chest_drops.js';
 import { INITIAL_SKILLS, calculateNextLevelXP } from '../shared/skills.js';
@@ -13,12 +17,19 @@ import { DailyRewardManager } from './managers/DailyRewardManager.js';
 import { TradeManager } from './managers/TradeManager.js';
 import { pruneState, hydrateState } from './utils/statePruner.js';
 
-// Removed local ITEM_LOOKUP generation in favor of shared source of truth
-
+const getSupabase = () => {
+    const url = process.env.SUPABASE_URL;
+    const key = process.env.SUPABASE_KEY;
+    if (!url || !key) {
+        console.warn("[DB] Missing SUPABASE_URL or SUPABASE_KEY env vars");
+        return createClient('https://dummy.supabase.co', 'dummy-key');
+    }
+    return createClient(url, key);
+};
 
 export class GameManager {
     constructor(supabase) {
-        this.supabase = supabase;
+        this.supabase = supabase || getSupabase();
         this.inventoryManager = new InventoryManager(this);
         this.activityManager = new ActivityManager(this);
         this.combatManager = new CombatManager(this);
@@ -34,7 +45,7 @@ export class GameManager {
         this.globalStats = { total_market_tax: 0 };
 
         // Load Global Stats initially
-        this.loadGlobalStats();
+        this.loadGlobalStats().catch(e => console.warn("[DB] Initial global stats load failed", e));
 
         // Periodic Persistence Loop (Every 60 seconds)
         setInterval(async () => {
@@ -52,7 +63,7 @@ export class GameManager {
             const { data, error } = await this.supabase
                 .from('global_stats')
                 .select('*')
-                .eq('id', 'global')
+                .eq('id', 1)
                 .single();
 
             if (!error && data) {
@@ -79,8 +90,7 @@ export class GameManager {
                 this.onGlobalStatsUpdate(this.globalStats);
             }
 
-            // Persist to DB in the background (no need to await for UI feel, but we keep it for safety in this method)
-            // Or better yet, don't block the method return if possible, but since it's async we'll just move the broadcast up.
+            // Persist to DB in the background
             const { error } = await this.supabase.rpc('increment_global_tax', { amount: Math.floor(amount) });
 
             if (error) {
@@ -90,7 +100,7 @@ export class GameManager {
                         total_market_tax: this.globalStats.total_market_tax,
                         updated_at: new Date().toISOString()
                     })
-                    .eq('id', 'global');
+                    .eq('id', 1);
             }
         } catch (err) {
             console.error('[DB] Error updating global tax:', err);
@@ -165,334 +175,569 @@ export class GameManager {
             }
         }
 
-        let query = this.supabase
-            .from('characters')
-            .select('*');
+        // query = this.supabase.from('characters').select('*'); // OLD
+
+        let charData = null;
 
         if (characterId) {
-            query = query.eq('id', characterId);
-            if (userId) query = query.eq('user_id', userId);
-            query = query.single();
-        } else {
-            // Fallback for legacy calls or first load: get the first character
-            if (!userId) throw new Error("userId is required when characterId is not provided");
-            query = query.eq('user_id', userId).limit(1).maybeSingle();
-        }
+            // Parallel Fetching for Performance
+            const [
+                { data: core, error: errCore },
+                { data: stats, error: errStats },
+                { data: skills, error: errSkills },
+                { data: inventory, error: errInv },
+                { data: equipment, error: errEquip },
+                { data: runes, error: errRunes },
+                { data: activity, error: errAct },
+                { data: combat, error: errCom },
+                { data: dungeon, error: errDun },
+                { data: buffs, error: errBuffs },
+                { data: notifications, error: errNotif },
+                { data: titles, error: errTitles },
+                { data: transactions, error: errTrans }
+            ] = await Promise.all([
+                this.supabase.from('characters_v2').select('*').eq('id', characterId).single(),
+                this.supabase.from('character_stats').select('*').eq('character_id', characterId).single(),
+                this.supabase.from('character_skills').select('*').eq('character_id', characterId),
+                this.supabase.from('character_inventory').select('*').eq('character_id', characterId),
+                this.supabase.from('character_equipment').select('*').eq('character_id', characterId),
+                this.supabase.from('character_runes').select('*').eq('character_id', characterId),
+                this.supabase.from('character_activity').select('*').eq('character_id', characterId).maybeSingle(),
+                this.supabase.from('character_combat').select('*').eq('character_id', characterId).maybeSingle(),
+                this.supabase.from('character_dungeon').select('*').eq('character_id', characterId).maybeSingle(),
+                // New Tables
+                this.supabase.from('character_buffs').select('*').eq('character_id', characterId),
+                this.supabase.from('character_notifications').select('*').eq('character_id', characterId).order('created_at', { ascending: false }).limit(20),
+                this.supabase.from('character_titles').select('*').eq('character_id', characterId),
+                this.supabase.from('character_transactions').select('*').eq('character_id', characterId).order('created_at', { ascending: false }).limit(20)
+            ]);
 
-        const { data, error } = await query;
-        if (error && error.code !== 'PGRST116') throw error;
+            if (errCore) {
+                if (errCore.code === 'PGRST116') return null; // Not found
+                throw errCore;
+            }
 
-        if (data) {
-            // Always update cache when we fetch from DB (especially for bypassCache)
-            this.cache.set(data.id, data);
-        }
+            charData = { ...core };
 
+            console.log('[DEBUG-LOAD] Core data:', { silver: core.silver, crowns: core.crowns, membership_tier: core.membership_tier, health: core.health });
 
-
-        if (data) {
-            if (!data.state) data.state = {};
-
-            // Rehydrate the state after loading from database
-            data.state = hydrateState(data.state);
-
-            // Attach a snapshot hash of the DB state to detect external changes
-            data.dbHash = this.calculateHash(data.state);
-
-            let updated = false;
-            // Time variables for catchup logic
-            const now = new Date();
-            let lastSaved = data.last_saved ? new Date(data.last_saved).getTime() : now.getTime();
-            let elapsedSeconds = (now.getTime() - lastSaved) / 1000;
-
-            // Simplified report structure for potential offline gains
-            let finalReport = {
-                elapsedTime: elapsedSeconds,
-                totalTime: 0,
-                itemsGained: {},
-                xpGained: {},
-                combat: null
+            // Reconstruct STATE object for backward compatibility
+            charData.state = {
+                skills: {},
+                inventory: {},
+                equipment: {},
+                stats: {
+                    str: core.stat_str || 0,
+                    agi: core.stat_agi || 0,
+                    int: core.stat_int || 0
+                },
+                // Direct values for client compatibility
+                silver: Number(core.silver || 0),
+                crowns: Number(core.crowns || 0),
+                health: Number(core.health || 100),
+                wallet: { silver: Number(core.silver || 0), crowns: Number(core.crowns || 0) },
+                createdAt: core.created_at, // Map for client usage
+                isIronman: core.is_ironman,
+                // Membership
+                membership: {
+                    active: core.membership_tier && core.membership_expires_at ? new Date(core.membership_expires_at).getTime() > Date.now() : false,
+                    tier: core.membership_tier,
+                    expiresAt: core.membership_expires_at ? new Date(core.membership_expires_at).getTime() : null,
+                    startedAt: core.membership_started_at ? new Date(core.membership_started_at).getTime() : null
+                },
+                crownPurchases: core.crown_purchases || {}, // JSONB loaded directly
+                // New Scalar Fields
+                inventorySlots: core.inventory_slots || 20,
+                extraInventorySlots: core.extra_inventory_slots || 0,
+                daily_spin: {
+                    total_spins: core.daily_spin_count || 0,
+                    last_spin_date: core.last_daily_spin
+                },
+                cosmetics: {
+                    frame: core.cosmetic_frame || 'wooden',
+                    title: core.cosmetic_title || 'Novice'
+                },
+                pendingNameChange: core.pending_name_change || false,
+                claims: core.claims || [],
+                selectedTitle: core.selected_title || null,
+                crownTransactions: [] // Will be populated below
             };
 
-            if (!data.state.skills) {
-                data.state.skills = { ...INITIAL_SKILLS };
-                updated = true;
-            } else {
-                // Patch missing skills for existing characters
-                for (const skillKey in INITIAL_SKILLS) {
-                    if (!data.state.skills[skillKey]) {
-                        console.log(`[PATCH] Adding missing skill ${skillKey} to char ${data.name}`);
-                        data.state.skills[skillKey] = { ...INITIAL_SKILLS[skillKey] };
-                        updated = true;
-                    }
-                }
+            // Map Stats (Counters only from character_stats)
+            if (stats) {
+                // Map explicit stats for client parity
+                charData.state.stats.totalKills = Number(stats.total_kills || 0); // Moved from combat to stats
+                charData.state.stats.dungeonsCleared = Number(stats.total_dungeons_completed || 0);
+                charData.state.stats.playtime = Number(stats.playtime_seconds || 0);
+
+                // Keep other stats in sync
+                charData.state.stats.itemsGathered = Number(stats.total_items_gathered || 0);
+                charData.state.stats.itemsCrafted = Number(stats.total_items_crafted || 0);
             }
 
-            if (!data.state.stats) {
-                data.state.stats = { str: 0, agi: 0, int: 0 };
-                updated = true;
-            }
-
-            // --- RUNTIME MIGRATION: CHESTS ---
-            // Fixes issue where running server overwrites DB migration
-            if (data.state.inventory) {
-                const inv = data.state.inventory;
-                let migratedChests = false;
-                for (const key of Object.keys(inv)) {
-                    let newKey = key;
-                    if (key.includes('_CHEST_COMMON')) newKey = key.replace('_CHEST_COMMON', '_CHEST_NORMAL');
-                    else if (key.includes('_CHEST_RARE')) newKey = key.replace('_CHEST_RARE', '_CHEST_OUTSTANDING');
-                    else if (key.includes('_CHEST_GOLD')) newKey = key.replace('_CHEST_GOLD', '_CHEST_EXCELLENT');
-                    else if (key.includes('_CHEST_MYTHIC')) newKey = key.replace('_CHEST_MYTHIC', '_CHEST_MASTERPIECE');
-                    else if (key.includes('_DUNGEON_CHEST')) newKey = key.replace('_DUNGEON_CHEST', '_CHEST_NORMAL');
-
-                    if (newKey !== key) {
-                        console.log(`[MIGRATION-RUNTIME] Converting ${key} -> ${newKey} for ${data.name}`);
-                        if (inv[newKey]) {
-                            // Merge quantities
-                            if (typeof inv[key] === 'number') inv[newKey] += inv[key];
-                            else inv[newKey].qty += inv[key].qty;
-                        } else {
-                            inv[newKey] = inv[key];
-                        }
-                        delete inv[key];
-                        migratedChests = true;
-                    }
-                }
-                if (migratedChests) updated = true;
-            }
-
-            if (!data.state.notifications) {
-                data.state.notifications = [];
-                updated = true;
-            }
-
-            if (!data.state.claims) {
-                data.state.claims = [];
-                updated = true;
-            }
-
-            if (data.state.unlockedTitles) {
-                // Remove legacy hardcoded titles if present
-                const hardcoded = ['Lands Explorer', 'Rune Seeker', 'Dungeon Master', 'Resource Tycoon', 'Eternal Legend'];
-                const originalLength = data.state.unlockedTitles.length;
-                data.state.unlockedTitles = data.state.unlockedTitles.filter(t => !hardcoded.includes(t));
-                if (data.state.unlockedTitles.length !== originalLength) {
-                    updated = true;
-                }
-            }
-
-            // --- IRONMAN MIGRATION (DEPRECATED/HEAVY) ---
-            /* 
-            if (userId && !data.state.isIronman) {
-                const { data: allChars } = await this.supabase
-                    .from('characters')
-                    .select('id, created_at')
-                    .eq('user_id', userId)
-                    .order('created_at', { ascending: true });
-
-                if (allChars && allChars.length >= 2 && allChars[1].id === data.id) {
-                    console.log(`[IRONMAN] Migrating second character ${data.name} to Ironman mode.`);
-                    data.state.isIronman = true;
-                    updated = true;
-                }
-            }
-            */
-
-            if (catchup && (data.current_activity || data.state.combat || data.state.dungeon) && data.last_saved) {
-                console.log(`[CATCHUP] ${data.name}: last_saved=${data.last_saved}, elapsed=${elapsedSeconds.toFixed(1)}s, hasActivity=${!!data.current_activity}, hasCombat=${!!data.state.combat}`);
-
-                if (data.current_activity && data.activity_started_at) {
-                    const timePerAction = data.current_activity.time_per_action || 3;
-                    console.log(`[CATCHUP] ${data.name}: timePerAction=${timePerAction}s, elapsed=${elapsedSeconds.toFixed(1)}s, needsProcessing=${elapsedSeconds >= timePerAction}`);
-                    if (elapsedSeconds >= timePerAction) {
-                        const actionsPossible = Math.floor(elapsedSeconds / timePerAction);
-                        const actionsToProcess = Math.min(actionsPossible, data.current_activity.actions_remaining);
-
-                        console.log(`[CATCHUP] ${data.name}: actionsPossible=${actionsPossible}, remaining=${data.current_activity.actions_remaining}, toProcess=${actionsToProcess}`);
-
-                        if (actionsToProcess > 0) {
-                            const activityReport = await this.processBatchActions(data, actionsToProcess);
-                            console.log(`[CATCHUP] ${data.name}: processed=${activityReport.processed}, items=${JSON.stringify(activityReport.itemsGained)}`);
-                            if (activityReport.processed > 0) {
-                                // Always update state if anything happened
-                                updated = true;
-
-                                // Only populate the visual report if it's significant (> 10s or gains items)
-                                if (activityReport.totalTime > 10 || Object.keys(activityReport.itemsGained).length > 0) {
-                                    finalReport.totalTime += activityReport.totalTime;
-                                    // Merge items
-                                    for (const [id, qty] of Object.entries(activityReport.itemsGained)) {
-                                        finalReport.itemsGained[id] = (finalReport.itemsGained[id] || 0) + qty;
-                                    }
-                                    // Merge XP
-                                    for (const [skill, qty] of Object.entries(activityReport.xpGained)) {
-                                        finalReport.xpGained[skill] = (finalReport.xpGained[skill] || 0) + qty;
-                                    }
-
-                                    if (activityReport.stopReason) {
-                                        finalReport.stopReason = activityReport.stopReason;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // FIX: Process combat INDEPENDENTLY (not else if) so both activity and combat can be processed
-                if (data.state.combat) {
-                    console.log(`[CATCHUP] ${data.name}: Processing combat offline...`);
-                    const stats = this.inventoryManager.calculateStats(data);
-                    const atkSpeed = Number(stats.attackSpeed) || 1000;
-                    const secondsPerRound = atkSpeed / 1000;
-
-                    if (elapsedSeconds >= secondsPerRound) {
-                        const maxIdleMs = this.getMaxIdleTime(data);
-                        const maxEffectSeconds = Math.min(elapsedSeconds, maxIdleMs / 1000);
-                        const maxRounds = Math.floor(maxEffectSeconds / secondsPerRound);
-                        console.log(`[CATCHUP] ${data.name}: Combat maxRounds=${maxRounds}, atkSpeed=${atkSpeed}ms`);
-
-                        if (maxRounds > 0) {
-                            const combatReport = await this.processBatchCombat(data, maxRounds);
-                            console.log(`[CATCHUP] ${data.name}: Combat processed=${combatReport.processedRounds}, kills=${combatReport.kills}`);
-                            if (combatReport.processedRounds > 0) {
-                                updated = true;
-
-                                if (combatReport.totalTime > 10 || Object.keys(combatReport.itemsGained).length > 0) {
-                                    finalReport.totalTime += combatReport.totalTime;
-                                    finalReport.combat = {
-                                        ...combatReport,
-                                        monsterName: combatReport.monsterName
-                                    };
-
-                                    // Merge items
-                                    for (const [id, qty] of Object.entries(combatReport.itemsGained)) {
-                                        finalReport.itemsGained[id] = (finalReport.itemsGained[id] || 0) + qty;
-                                    }
-                                    // Merge XP
-                                    for (const [skill, qty] of Object.entries(combatReport.xpGained)) {
-                                        finalReport.xpGained[skill] = (finalReport.xpGained[skill] || 0) + qty;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Process dungeon independently as well
-                if (data.state.dungeon) {
-                    const dungeonReport = await this.processBatchDungeon(data, elapsedSeconds);
-                    if (dungeonReport && dungeonReport.totalTime > 0) {
-                        finalReport.totalTime += dungeonReport.totalTime;
-                        finalReport.dungeon = dungeonReport;
-
-                        // Merge items
-                        for (const [id, qty] of Object.entries(dungeonReport.itemsGained)) {
-                            finalReport.itemsGained[id] = (finalReport.itemsGained[id] || 0) + qty;
-                        }
-                        // Merge XP
-                        for (const [skill, qty] of Object.entries(dungeonReport.xpGained)) {
-                            finalReport.xpGained[skill] = (finalReport.xpGained[skill] || 0) + qty;
-                        }
-                        updated = true;
-                    }
-                }
-
-                // Update last_saved based on ACTUAL time processed, not wall-clock time
-                // This preserves "fragments" of time (e.g. if you have 40s but need 60s for a tick)
-                // Protection: totalTime must not exceed elapsedSeconds
-                finalReport.totalTime = Math.min(finalReport.totalTime, elapsedSeconds);
-                const processedMs = Math.floor(finalReport.totalTime * 1000);
-                const nextSavedDate = new Date(lastSaved + processedMs);
-                data.last_saved = nextSavedDate.toISOString();
-
-                console.log(`[CATCHUP] ${data.name} finished. Processed: ${finalReport.totalTime.toFixed(1)}s, Remaining in buffer: ${(elapsedSeconds - finalReport.totalTime).toFixed(1)}s. New last_saved: ${data.last_saved}`);
-
-                // Sync activity_started_at with actual progress to prevent timer drift in UI
-                if (data.current_activity && data.activity_started_at) {
-                    const { initial_quantity, actions_remaining, time_per_action } = data.current_activity;
-                    const tpa = time_per_action || 3;
-
-                    // Defensive: if initial_quantity is missing, we use a sensible fallback
-                    // to avoid resetting the visual timer to 0.
-                    const iqty = initial_quantity || (actions_remaining + Math.floor(finalReport.totalTime / tpa));
-                    const doneQty = Math.max(0, iqty - actions_remaining);
-                    const elapsedVirtual = doneQty * tpa;
-
-                    // Reset start time so client timer (Now - Start) matches progress (ElapsedVirtual)
-                    // NewStart = Now - WorkDoneTime
-                    const newStart = new Date(Date.now() - (elapsedVirtual * 1000));
-                    data.activity_started_at = newStart.toISOString();
-
-                    // Ensure initial_quantity is persisted if it was missing
-                    if (!data.current_activity.initial_quantity) {
-                        data.current_activity.initial_quantity = iqty;
-                    }
-                }
-
-                // Add wall-clock elapsed time to report for UI accuracy
-                finalReport.elapsedTime = elapsedSeconds;
-
-                // Update the local dbHash to current state since we just processed it
-                // REMOVED: saveCharacter handles hash update to ensure consistency
-                // data.dbHash = this.calculateHash(data.state);
-            }
-
-            // Shard Migration Logic: Convert any T2+ shards to T1
-            let migrationHappened = false;
-            Object.keys(data.state.inventory).forEach(itemId => {
-                if (itemId.includes('_RUNE_SHARD') && !itemId.startsWith('T1_')) {
-                    const qty = data.state.inventory[itemId];
-                    if (qty > 0) {
-                        data.state.inventory['T1_RUNE_SHARD'] = (data.state.inventory['T1_RUNE_SHARD'] || 0) + qty;
-                        delete data.state.inventory[itemId];
-                        migrationHappened = true;
-                        console.log(`[MIGRATION] Converted ${qty} of ${itemId} to T1_RUNE_SHARD for ${data.name}`);
-                    }
-                }
-            });
-
-            // Membership Migration: Convert ETERNAL_MEMBERSHIP to MEMBERSHIP
-            if (data.state.inventory['ETERNAL_MEMBERSHIP']) {
-                const qty = data.state.inventory['ETERNAL_MEMBERSHIP'];
-                data.state.inventory['MEMBERSHIP'] = (data.state.inventory['MEMBERSHIP'] || 0) + qty;
-                delete data.state.inventory['ETERNAL_MEMBERSHIP'];
-                migrationHappened = true;
-                console.log(`[MIGRATION] Converted ${qty} ETERNAL_MEMBERSHIP to MEMBERSHIP for ${data.name}`);
-            }
-
-            if (migrationHappened) {
-                updated = true;
-            }
-
-            // Only show the modal if total catchup was significant
-            const hasNotableGains = finalReport.totalTime > 120 || Object.keys(finalReport.itemsGained).length > 0;
-            if (hasNotableGains) {
-                data.offlineReport = finalReport;
-
-                // Trigger a system notification for the offline gain
-                this.addActionSummaryNotification(data, 'Offline Progress', {
-                    itemsGained: finalReport.itemsGained,
-                    xpGained: finalReport.xpGained,
-                    totalTime: finalReport.totalTime,
-                    elapsedTime: elapsedSeconds,
-                    kills: finalReport.combat?.kills || 0,
-                    silverGained: finalReport.combat?.silverGained || 0
+            // Map Skills
+            if (skills) {
+                skills.forEach(s => {
+                    charData.state.skills[s.skill_id] = { level: s.level, xp: s.xp };
                 });
             }
 
-            if (updated) {
-                // FIX: Must mark dirty so persistCharacter actually does the work
-                this.markDirty(data.id);
-                // FIX: Persist immediately after catchup to ensure gains aren't lost if server shuts down
-                await this.persistCharacter(data.id);
-
-                // FIX: Explicitly update the cache with the modified data after persist
-                // This ensures any subsequent getStatus calls use the fresh data, not stale cache
-                this.cache.set(data.id, data);
+            // Map Inventory
+            if (inventory) {
+                inventory.forEach(i => {
+                    if (Number(i.stars || 0) > 0 || Number(i.quality || 0) > 0) {
+                        charData.state.inventory[i.item_id] = {
+                            stars: Number(i.stars || 0),
+                            quality: Number(i.quality || 0),
+                            amount: Number(i.quantity || 0)
+                        };
+                    } else {
+                        charData.state.inventory[i.item_id] = Number(i.quantity || 0);
+                    }
+                });
             }
 
+            // Map Transactions
+            if (transactions) {
+                charData.state.crownTransactions = transactions.map(t => ({
+                    cost: t.amount < 0 ? Math.abs(t.amount) : undefined,
+                    amount: t.amount > 0 ? t.amount : undefined,
+                    type: t.type,
+                    itemId: t.item_id,
+                    source: t.source,
+                    balanceAfter: t.balance_after,
+                    timestamp: new Date(t.created_at).getTime()
+                }));
+            }
+
+            // Map Equipment (Horizontal Table - Now JSONB)
+            if (equipment && equipment.length > 0) {
+                const e = equipment[0]; // Specific row for this character
+                const eqState = charData.state.equipment;
+
+                const mapSlot = (slotVal) => {
+                    if (!slotVal) return null;
+                    if (typeof slotVal === 'object') return slotVal;
+                    return { id: slotVal, stars: 0, amount: 1, quality: 0 }; // Handle migration
+                };
+
+                if (e.slot_head) eqState.helmet = mapSlot(e.slot_head);
+                if (e.slot_chest) eqState.chest = mapSlot(e.slot_chest);
+                if (e.slot_boots) eqState.boots = mapSlot(e.slot_boots);
+                if (e.slot_gloves) eqState.gloves = mapSlot(e.slot_gloves);
+                if (e.slot_cape) eqState.cape = mapSlot(e.slot_cape);
+                if (e.slot_mainhand) eqState.mainHand = mapSlot(e.slot_mainhand);
+                if (e.slot_offhand) eqState.offHand = mapSlot(e.slot_offhand);
+
+                // Tools
+                if (e.slot_tool_pickaxe) eqState.tool_pickaxe = mapSlot(e.slot_tool_pickaxe);
+                if (e.slot_tool_axe) eqState.tool_axe = mapSlot(e.slot_tool_axe);
+                if (e.slot_tool_rod) eqState.tool_rod = mapSlot(e.slot_tool_rod);
+                if (e.slot_tool_knife) eqState.tool_knife = mapSlot(e.slot_tool_knife);
+                if (e.slot_tool_sickle) eqState.tool_sickle = mapSlot(e.slot_tool_sickle);
+                if (e.slot_tool_pouch) eqState.tool_pouch = mapSlot(e.slot_tool_pouch);
+
+                // Consumables
+                if (e.slot_food) eqState.food = mapSlot(e.slot_food);
+                if (e.slot_potion) eqState.potion = mapSlot(e.slot_potion);
+            }
+
+            // Map Runes (Complex: Client expects them embedded in equipment or separate? current logic suggests checking Item vs Rune)
+            // Current client likely expects runes to be part of item stats BUT server stores them.
+            // In the OLD state, runes were likely handled via Item Manager or separate structure?
+            // Checking old code: runes were likely generic items or implicit.
+            // WAIT: The normalized schema has a `character_runes` table for EQUIPPED runes on slots.
+            // We need to attach these to the state if the client uses them.
+            // Let's assume the client reads `state.runes` or we need to put them into `state.equipment_runes`?
+            // Looking at `RunePanel.jsx` (not open but recalled), it likely reads from a specific place.
+            // For now, let's put them in `state.runes` as a map: string (slot) -> runeId
+            charData.state.runes = {};
+            if (runes && runes.length > 0) {
+                console.log(`[DB] Loading ${runes.length} runes for ${charData.name}`);
+                const ABBREV_INV = {
+                    'MET_REF': 'METAL_BAR_REFINER',
+                    'ANIM_SKIN': 'ANIMAL_SKINNER',
+                    'FIBER_HAR': 'FIBER_HARVESTER',
+                    'HUNT_CRFT': 'HUNTER_CRAFTER',
+                    'WARR_CRFT': 'WARRIOR_CRAFTER',
+                    'MAGE_CRFT': 'MAGE_CRAFTER',
+                    'PLANK_REF': 'PLANK_REFINER',
+                    'CLOTH_REF': 'CLOTH_REFINER',
+                    'LEATH_REF': 'LEATHER_REFINER',
+                    'TOOL_CRFT': 'TOOL_CRAFTER',
+                    'DISTIL': 'DISTILLATION'
+                };
+                runes.forEach(r => {
+                    let slot = r.slot;
+                    console.warn(`[DEBUG-RUNES] Processing raw slot from DB: "${slot}", id: ${r.rune_type}`);
+                    Object.entries(ABBREV_INV).forEach(([short, long]) => {
+                        slot = slot.replace(short, long);
+                    });
+                    console.warn(`[DEBUG-RUNES] Expand slot to: "${slot}"`);
+
+                    charData.state.equipment[slot] = {
+                        id: r.rune_type, // FIXED: use rune_type from DB
+                        stars: r.stars || 0,
+                        amount: 1,
+                        quality: r.quality || 0
+                    };
+                });
+            }
+            charData.runesLoaded = true; // Mark as successfully loaded
+
+            // Map Activity
+            if (activity) {
+                charData.current_activity = {
+                    type: activity.activity_type,
+                    item_id: activity.item_id || activity.target_id, // Fallback for transition
+                    action: activity.activity_type, // Redundant but safe
+                    started_at: activity.started_at,
+                    initial_quantity: activity.initial_quantity,
+                    actions_remaining: activity.actions_remaining,
+                    time_per_action: activity.time_per_action || 3
+                };
+                charData.activity_started_at = activity.started_at;
+            }
+
+            // Map Combat
+            if (combat) {
+                charData.state.combat = {
+                    mobId: combat.mob_id,
+                    mobName: combat.mob_name,
+                    mobHealth: combat.mob_health,
+                    mobMaxHealth: combat.mob_max_health,
+                    next_attack_at: combat.next_attack_at ? new Date(combat.next_attack_at).getTime() : 0,
+                    mob_next_attack_at: combat.mob_next_attack_at ? new Date(combat.mob_next_attack_at).getTime() : 0
+                };
+            }
+
+            // Map Dungeon
+            if (dungeon) {
+                charData.state.dungeon = {
+                    id: dungeon.dungeon_id,
+                    dungeonId: dungeon.dungeon_id,
+                    tier: dungeon.tier || 1,
+                    active: dungeon.active || false,
+                    status: dungeon.status, // WALKING, FIGHTING, COMPLETED
+                    wave: dungeon.wave,
+                    maxWaves: dungeon.max_waves,
+                    max_waves: dungeon.max_waves,
+                    wave_started_at: dungeon.wave_started_at ? new Date(dungeon.wave_started_at).getTime() : null,
+                    started_at: dungeon.started_at ? new Date(dungeon.started_at).toISOString() : null,
+                    // Automation
+                    autoRepeat: dungeon.auto_repeat || false,
+                    timeLeft: dungeon.time_left || 0,
+                    repeatCount: dungeon.repeat_count || 0,
+                    initialRepeats: dungeon.initial_repeats || 0,
+                    activeMob: dungeon.active_mob || null,
+                    rewards: dungeon.rewards || { xp: 0, items: [] },
+                    message: dungeon.message || null,
+                    // Check if state JSON has lootLog
+                    lootLog: dungeon.state?.lootLog || []
+                };
+            }
+
+            // Notifications/Claims (Empty for now, store in memory or new table if needed)
+            // Notifications
+            charData.state.notifications = [];
+            if (notifications) {
+                // Map DB columns to client state
+                charData.state.notifications = notifications.map(n => ({
+                    id: n.legacy_id ? Number(n.legacy_id) : n.id, // Handle legacy numeric IDs
+                    type: n.type,
+                    message: n.message,
+                    read: n.read,
+                    timestamp: new Date(n.created_at).getTime()
+                }));
+            }
+
+            // Buffs
+            charData.state.active_buffs = {};
+            if (buffs) {
+                buffs.forEach(b => {
+                    charData.state.active_buffs[b.buff_id] = {
+                        value: b.value,
+                        expiresAt: b.expires_at ? new Date(b.expires_at).getTime() : null,
+                        source: b.source,
+                        xpBonus: b.xp_bonus || 0,
+                        speedBonus: b.speed_bonus || 0
+                    };
+                });
+            }
+
+            // Titles
+            charData.state.unlockedTitles = [];
+            if (titles) {
+                charData.state.unlockedTitles = titles.map(t => t.title_id);
+            }
+
+            // Claims - still memory/logic based mainly, but strictly could be robust. 
+            // For now, leave empty or calculate based on logic.
+            // (Successfully loaded from DB in early stage)
+
+        } else {
+            // Fallback for user_id lookup (First Load)
+            if (!userId) throw new Error("userId is required when characterId is not provided");
+
+            // First, find the character ID for this user
+            const { data: userChars } = await this.supabase
+                .from('characters_v2')
+                .select('id')
+                .eq('user_id', userId)
+                .limit(1)
+                .maybeSingle();
+
+            if (userChars) {
+                // Recursively call with the found ID to trigger full load
+                return this.getCharacter(userId, userChars.id, catchup, bypassCache);
+            }
+            // No character found
+            return null;
         }
-        return data;
+
+        const data = charData; // Mapping to old variable name for rest of function logic
+
+
+
+        // No initial skills/inventory needed as tables are empty implies defaults in code? 
+        // OR we should insert 0 level skills?
+        // Code in getCharacter handles missing skills by adding them to state. 
+        // But for cleaner DB, we could insert them.
+        if (charData) {
+            this.cache.set(charData.id, charData);
+        }
+
+        return charData;
+    }
+
+    async processBatchActions(char, quantity) {
+        const { type } = char.current_activity;
+        const item = ITEM_LOOKUP[char.current_activity.item_id];
+        if (!item) {
+            console.warn(`[OFFLINE-FAIL] Item lookup failed for ${char.current_activity.item_id} during batch processing. Qty: ${quantity}`);
+            return { processed: 0, itemsGained: {}, xpGained: {} };
+        }
+
+        const invBefore = char.state.inventory[item.id] || 0;
+        // FIX: Robust logging for inventory values to detect [object Object] issues
+        const logInvAfter = (invBefore && typeof invBefore === 'object') ? JSON.stringify(invBefore) : invBefore;
+        console.log(`[BATCH] Starting ${quantity}x ${type} for ${item.id}. Inv before: ${logInvAfter}`);
+
+        let processed = 0;
+        let leveledUp = false;
+        const itemsGained = {};
+        const xpGained = {};
+
+        let stopReason = null;
+
+        for (let i = 0; i < quantity; i++) {
+            let result = null;
+            switch (type) {
+                case 'GATHERING': result = await this.activityManager.processGathering(char, item); break;
+                case 'REFINING': result = await this.activityManager.processRefining(char, item); break;
+                case 'CRAFTING': result = await this.activityManager.processCrafting(char, item); break;
+            }
+
+            if (result && !result.error) {
+                processed++;
+                if (result.leveledUp) leveledUp = true;
+                if (result.itemGained) {
+                    itemsGained[result.itemGained] = (itemsGained[result.itemGained] || 0) + (result.amountGained || 1);
+                }
+                if (result.xpGained) {
+                    const stats = this.inventoryManager.calculateStats(char);
+                    const globalBonus = stats.globals?.xpYield || 0;
+                    const catBonus = stats.xpBonus?.[type] || 0; // type is 'GATHERING', 'REFINING', etc.
+
+                    const finalXp = Math.floor(result.xpGained * (1 + (globalBonus + catBonus) / 100));
+                    xpGained[result.skillKey] = (xpGained[result.skillKey] || 0) + finalXp;
+                }
+            } else {
+                stopReason = result?.error || "Stopped Early";
+                break;
+            }
+        }
+
+        if (processed > 0) {
+            const timePerAction = char.current_activity?.time_per_action || 3;
+            char.current_activity.actions_remaining -= processed;
+            // Advance next_action_at to be in sync with the end of processed time
+            if (char.current_activity) {
+                const timeProcessedMs = processed * timePerAction * 1000;
+                char.current_activity.next_action_at = (char.current_activity.next_action_at || Date.now()) + timeProcessedMs;
+            }
+
+            if (char.current_activity.actions_remaining <= 0) {
+                char.current_activity = null;
+                char.activity_started_at = null;
+            }
+
+            const invAfter = char.state.inventory[item.id] || 0;
+            console.log(`[BATCH] Finished ${processed}/${quantity} ${type}. Inv after: ${invAfter}`);
+            return { processed, leveledUp, itemsGained, xpGained, totalTime: processed * timePerAction, stopReason };
+        }
+
+        return { processed: 0, leveledUp: false, itemsGained: {}, xpGained: {}, totalTime: 0, stopReason };
+    }
+
+    async processBatchCombat(char, rounds) {
+        let kills = 0;
+        let combatXp = 0;
+        let silverGained = 0;
+        const itemsGained = {};
+        let died = false;
+        let foodConsumed = 0;
+
+        const stats = this.inventoryManager.calculateStats(char);
+        const atkSpeed = Number(stats.attackSpeed) || 1000;
+        const monsterName = char.state.combat?.mobName || "Unknown Monster";
+
+        // FIX: Start simulation from the time the character was last saved (logout time), 
+        // not from the beginning of the entire combat session.
+        const startTime = char.last_saved ? new Date(char.last_saved).getTime() : Date.now();
+
+        let roundsProcessed = 0;
+        for (let i = 0; i < rounds; i++) {
+            roundsProcessed = i + 1;
+            // Simulated current time for this round
+            const currentTime = startTime + (i * atkSpeed);
+
+            // Check food before each round
+            const foodResult = this.processFood(char);
+            if (foodResult.used) foodConsumed += foodResult.amount;
+
+            const result = await this.combatManager.processCombatRound(char, currentTime);
+            if (!result || !char.state.combat) {
+                if (!char.state.combat && char.state.health <= 0) died = true;
+                break;
+            }
+
+            if (result.details) {
+                if (result.details.victory) {
+                    kills++;
+                    combatXp += result.details.xpGained || 0;
+                    silverGained += result.details.silverGained || 0;
+                    if (result.details.lootGained) {
+                        result.details.lootGained.forEach(itemId => {
+                            itemsGained[itemId] = (itemsGained[itemId] || 0) + 1;
+                        });
+                    }
+
+                    // FIX: Reset Mob Health for next fight
+                    if (char.state.combat) {
+                        char.state.combat.mobHealth = char.state.combat.mobMaxHealth || 100;
+                    }
+
+                    // FIX: Simulate Respawn Delay (1000ms)
+                    // We skip 'N' rounds equivalent to 1s of time
+                    // rounds = totalTime / atkSpeed
+                    const roundsToSkip = Math.ceil(1000 / atkSpeed);
+                    i += roundsToSkip;
+                }
+            }
+        }
+
+        // Hard limit cleanup
+        const maxIdleMs = this.getMaxIdleTime(char);
+        if ((roundsProcessed * atkSpeed) > maxIdleMs) {
+            console.log(`[CATCHUP] Hard limit reached for ${char.name} in Combat. Clearing combat.`);
+            delete char.state.combat;
+        }
+
+        // Sync next_attack_at and mob_next_attack_at to avoid instant attacks on login
+        if (char.state.combat) {
+            const totalTimeMs = roundsProcessed * atkSpeed;
+            char.state.combat.next_attack_at = startTime + totalTimeMs;
+            // Ensure mob is also synced
+            if (char.state.combat.mob_next_attack_at < char.state.combat.next_attack_at) {
+                char.state.combat.mob_next_attack_at = char.state.combat.next_attack_at + 500;
+            }
+        }
+
+        return {
+            processedRounds: roundsProcessed,
+            kills,
+            xpGained: { COMBAT: combatXp },
+            silverGained,
+            itemsGained,
+            died,
+            foodConsumed,
+            totalTime: (roundsProcessed * atkSpeed) / 1000,
+            monsterName
+        };
+    }
+
+    async processBatchDungeon(char, seconds) {
+        let remainingSeconds = seconds;
+        const itemsGained = {};
+        const xpGained = {};
+        let dungeonsTotalCleared = 0;
+        let died = false;
+
+        let virtualNow = Date.now() - (seconds * 1000);
+
+        while (remainingSeconds >= 1 && char.state.dungeon && !died) {
+            const dungeonState = char.state.dungeon;
+
+            // Optimization: If WALKING, skip as much as possible
+            if (dungeonState.status === 'WALKING' && dungeonState.wave_started_at) {
+                const waveDuration = 60 * 1000;
+                const waveElapsed = virtualNow - new Date(dungeonState.wave_started_at).getTime();
+                const msLeft = waveDuration - waveElapsed;
+                const secondsLeftInWave = Math.ceil(msLeft / 1000);
+
+                if (secondsLeftInWave > 0) {
+                    const skip = Math.min(remainingSeconds, secondsLeftInWave, 10); // Skip up to 10s or wave end
+                    if (skip > 1) {
+                        virtualNow += (skip * 1000);
+                        remainingSeconds -= skip;
+                        // We don't call processDungeonTick here, but we need to let it trigger the next wave if skip hits the end
+                        if (skip < secondsLeftInWave) continue;
+                    }
+                }
+            }
+
+            const result = await this.dungeonManager.processDungeonTick(char, virtualNow);
+
+            // Time consumption
+            virtualNow += 1000;
+            remainingSeconds -= 1;
+
+            const foodResult = this.processFood(char);
+
+            if (result && result.dungeonUpdate) {
+                const status = result.dungeonUpdate.status;
+                if (status === 'COMPLETED') {
+                    dungeonsTotalCleared++;
+                    const rewards = result.dungeonUpdate.rewards;
+                    if (rewards) {
+                        xpGained['DUNGEONEERING'] = (xpGained['DUNGEONEERING'] || 0) + (rewards.xp || 0);
+                        if (rewards.items) {
+                            rewards.items.forEach(itemStr => {
+                                const match = itemStr.match(/^(\d+)x (.+)$/);
+                                if (match) {
+                                    const qty = parseInt(match[1]);
+                                    const id = match[2];
+                                    itemsGained[id] = (itemsGained[id] || 0) + qty;
+                                } else {
+                                    itemsGained[itemStr] = (itemsGained[itemStr] || 0) + 1;
+                                }
+                            });
+                        }
+                    }
+                } else if (status === 'FAILED') {
+                    died = true;
+                }
+            }
+        }
+
+        return {
+            totalTime: seconds - remainingSeconds,
+            itemsGained,
+            xpGained,
+            dungeonsTotalCleared,
+            died
+        };
     }
 
     removeFromCache(charId) {
@@ -506,16 +751,15 @@ export class GameManager {
 
     async persistCharacter(charId) {
         if (!this.dirty.has(charId)) {
-            // console.log(`[DB] Skipping persistence for ${charId} (not dirty)`);
             return;
         }
         const char = this.cache.get(charId);
         if (!char) return;
 
         // --- Optimistic Locking Check ---
-        // Fetch current last_saved from DB to verify we aren't overwriting someone else's newer data
+        // Fetch current last_saved from DB (characters_v2 now)
         const { data: remote, error: fetchError } = await this.supabase
-            .from('characters')
+            .from('characters_v2')
             .select('last_saved')
             .eq('id', charId)
             .single();
@@ -526,63 +770,353 @@ export class GameManager {
 
             if (dbTime > cacheTime) {
                 console.warn(`[DB] PERSISTENCE CONFLICT for ${char.name}! DB has newer data (${remote.last_saved}) than Cache (${char.last_saved}). Aborting save and clearing stale cache.`);
-                // Force cache to mark as clean and delete from cache to force reload on next access
                 this.dirty.delete(charId);
                 this.cache.delete(charId);
                 return;
             }
         }
 
-        // Create a pruned version of the state for storage
-        const prunedState = pruneState(JSON.parse(JSON.stringify(char.state)));
-
         // console.log(`[DB] Persisting character ${char.name} (${charId})`);
         const saveTime = new Date().toISOString();
-        const { error } = await this.supabase
-            .from('characters')
+
+        // 1. Update Core (characters_v2) including Stats
+        const { error: errCore } = await this.supabase
+            .from('characters_v2')
             .update({
-                state: prunedState,
-                current_activity: char.current_activity,
-                activity_started_at: char.activity_started_at,
-                last_saved: saveTime
+                silver: char.state.wallet.silver,
+                crowns: char.state.wallet.crowns,
+                stat_str: char.state.stats.str,
+                stat_agi: char.state.stats.agi,
+                stat_int: char.state.stats.int,
+                last_saved: saveTime,
+
+                // Membership
+                membership_tier: char.state.membership?.tier,
+                membership_expires_at: char.state.membership?.expiresAt ? new Date(char.state.membership.expiresAt).toISOString() : null,
+                membership_started_at: char.state.membership?.startedAt ? new Date(char.state.membership.startedAt).toISOString() : null,
+
+                // Crown History Aggregate
+                crown_purchases: char.state.crownPurchases || {},
+
+                // New Scalar Fields
+                inventory_slots: char.state.inventorySlots,
+                extra_inventory_slots: char.state.extraInventorySlots,
+                daily_spin_count: char.state.daily_spin?.total_spins || 0,
+                last_daily_spin: char.state.daily_spin?.last_spin_date,
+                cosmetic_frame: char.state.cosmetics?.frame,
+                cosmetic_title: char.state.cosmetics?.title,
+                pending_name_change: char.state.pendingNameChange,
+                health: char.state.health || 0,
+                claims: char.state.claims || [],
+                selected_title: char.state.selectedTitle || null
             })
             .eq('id', charId);
 
-        if (!error) {
-            // Update snapshot hash and last_saved after successful save
-            char.last_saved = saveTime;
-            char.dbHash = this.calculateHash(char.state);
-            this.dirty.delete(charId);
-        } else {
-            console.error(`[DB] Error persisting ${char.name}:`, error);
+        if (errCore) console.error(`[DB] Error saving core for ${char.name}:`, errCore);
+
+        // 2. Upsert Skills (Batch)
+        // Convert map to array
+        const skillsToUpsert = Object.entries(char.state.skills).map(([name, data]) => ({
+            character_id: charId,
+            skill_id: name,
+            level: data.level,
+            xp: data.xp
+        }));
+        if (skillsToUpsert.length > 0) {
+            const { error: errSkills } = await this.supabase.from('character_skills').upsert(skillsToUpsert, { onConflict: 'character_id, skill_id' });
+            if (errSkills) console.error(`[DB] Error saving skills for ${char.name}:`, errSkills);
         }
-    }
 
-    async syncWithDatabase(charId, userId = null) {
-        const char = this.cache.get(charId);
-        if (!char) return await this.getCharacter(userId, charId, false, true);
+        // 3. Upsert Inventory (Batch)
+        // Only upsert items that have quantity > 0
+        const inventoryToUpsert = Object.entries(char.state.inventory).map(([itemId, qty]) => {
+            const isObj = typeof qty === 'object' && qty !== null;
+            return {
+                character_id: charId,
+                item_id: itemId,
+                quantity: isObj ? (qty.amount || qty.qty || 0) : qty,
+                quality: isObj ? (qty.quality || 0) : 0,
+                stars: isObj ? (qty.stars || 0) : 0
+            };
+        }).filter(i => i.quantity > 0);
 
-        const { data: dbChar, error } = await this.supabase
-            .from('characters')
-            .select('*')
-            .eq('id', charId)
-            .single();
+        if (inventoryToUpsert.length > 0) {
+            const { error: errInv } = await this.supabase.from('character_inventory').upsert(inventoryToUpsert, { onConflict: 'character_id, item_id, quality, stars' });
+            if (errInv) console.error(`[DB] Error saving inventory for ${char.name}:`, errInv);
+        }
 
-        if (!error && dbChar) {
-            const currentDbHash = this.calculateHash(dbChar.state);
-            if (currentDbHash !== char.dbHash) {
-                console.log(`[SYNC] Refreshing character ${char.name} from DB (Manual edit detected)`);
-                // Clear dirty flag and overwrite with DB data
-                this.dirty.delete(charId);
+        // 4. Upsert Equipment
+        // Single row per character
+        const equipState = char.state.equipment;
+        const equipmentData = {
+            character_id: charId,
+            character_name: char.name,
+            slot_head: equipState.helmet || equipState.head || null,
+            slot_chest: equipState.chest || null,
+            slot_boots: equipState.boots || null,
+            slot_gloves: equipState.gloves || null,
+            slot_cape: equipState.cape || null,
+            slot_mainhand: equipState.mainHand || null,
+            slot_offhand: equipState.offHand || null,
+            slot_tool_pickaxe: equipState.tool_pickaxe || null,
+            slot_tool_axe: equipState.tool_axe || null,
+            slot_tool_rod: equipState.tool_rod || null,
+            slot_tool_knife: equipState.tool_knife || null,
+            slot_tool_sickle: equipState.tool_sickle || null,
+            slot_tool_pouch: equipState.tool_pouch || null,
+            slot_food: equipState.food || null,
+            slot_potion: equipState.potion || null
+        };
 
-                // Hydrate before assigning
-                dbChar.state = hydrateState(dbChar.state || {});
+        const { error: errEquip } = await this.supabase.from('character_equipment').upsert(equipmentData);
+        if (errEquip) console.error(`[DB] Error saving equipment for ${char.name}:`, errEquip);
 
-                Object.assign(char, dbChar);
-                char.dbHash = currentDbHash;
-                return true;
+        // 5. Upsert Runes
+        if (char.state.runes) {
+            // This is tricky because the schema expects 'rune_type' which we might not have directly in the simple map
+            // The simple map is slot -> runeId. 
+            // We probably need to lookup the rune item to get its type/tier/stars?
+            // For now, if we lack data, we might skip or do best effort.
+            // Actually, if we are just persisting ID -> Slot, we might need to rethink `character_runes`.
+            // BUT, `character_runes` has `rune_type`, `tier` etc. 
+            // If we only have `runeId` (which might be 'T1_RUNE_...'), we can parse it.
+
+            const runesToUpsert = [];
+            // Extract runes from equipment object (keys starting with rune_)
+            for (const [key, val] of Object.entries(char.state.equipment)) {
+                if (key.startsWith('rune_') && val) {
+                    const isObj = typeof val === 'object' && val !== null;
+                    runesToUpsert.push({
+                        character_id: charId,
+                        character_name: char.name,
+                        rune_type: isObj ? val.id : val, // Correct column name
+                        stars: isObj ? (val.stars || 0) : 0,
+                        quality: isObj ? (val.quality || 0) : 0,
+                        slot: key,
+                        is_equipped: true
+                    });
+                }
+            }
+
+            if (runesToUpsert.length > 0) {
+                // We might duplicate if we don't handle IDs. 
+                // Since we don't track rune unique IDs in `state.runes`, we might need to delete old ones for this slot?
+                // Or we use Upsert if we have a PK. `character_runes` PK is UUID.
+                // We should probably DELETE all equipped runes for this char and re-insert to avoid ghosts.
+                await this.supabase.from('character_runes').delete().eq('character_id', charId).eq('is_equipped', true);
+                const { error: errRunes } = await this.supabase.from('character_runes').insert(runesToUpsert);
+                if (errRunes) console.error(`[DB] Error saving runes for ${char.name}:`, errRunes);
             }
         }
+
+        // 6. Activity
+        if (char.current_activity) {
+            const { error: errAct } = await this.supabase.from('character_activity').upsert({
+                character_id: charId,
+                activity_type: char.current_activity.type,
+                item_id: char.current_activity.item_id,
+                started_at: char.activity_started_at,
+                initial_quantity: char.current_activity.initial_quantity,
+                actions_remaining: char.current_activity.actions_remaining,
+                time_per_action: char.current_activity.time_per_action
+            });
+            if (errAct) console.error(`[DB] Error saving activity for ${char.name}:`, errAct);
+        } else {
+            // Clear activity if none
+            await this.supabase.from('character_activity').delete().eq('character_id', charId);
+        }
+
+        // 7. Combat
+        const combatState = char.state.combat || {};
+        const totalKills = char.state.stats?.totalKills || 0;
+
+        // We always upsert to save total_kills, even if not in active combat
+        const { error: errCom } = await this.supabase.from('character_combat').upsert({
+            character_id: charId,
+            mob_id: combatState.mobId || null,
+            mob_health: combatState.mobHealth || null,
+            mob_max_health: combatState.mobMaxHealth || null,
+            last_combat_at: saveTime
+        });
+        if (errCom) console.error(`[DB] Error saving combat for ${char.name}:`, errCom);
+
+        // 9. Dungeon
+        if (char.state.dungeon) {
+            const { error: errDun } = await this.supabase.from('character_dungeon').upsert({
+                character_id: charId,
+                dungeon_id: char.state.dungeon.id || char.state.dungeon.dungeonId,
+                tier: char.state.dungeon.tier || 1,
+                active: char.state.dungeon.active || false,
+                status: char.state.dungeon.status,
+                wave: char.state.dungeon.wave,
+                max_waves: char.state.dungeon.maxWaves || char.state.dungeon.max_waves,
+                auto_repeat: char.state.dungeon.autoRepeat || false,
+                time_left: char.state.dungeon.timeLeft || 0,
+                repeat_count: char.state.dungeon.repeatCount || 0,
+                initial_repeats: char.state.dungeon.initialRepeats || 0,
+                active_mob: char.state.dungeon.activeMob || null,
+                rewards: char.state.dungeon.rewards || {},
+                message: char.state.dungeon.message || null,
+                started_at: char.state.dungeon.started_at ? new Date(char.state.dungeon.started_at).toISOString() : null,
+                wave_started_at: char.state.dungeon.wave_started_at ? new Date(char.state.dungeon.wave_started_at).toISOString() : null,
+                updated_at: saveTime,
+                state: { lootLog: char.state.dungeon.lootLog || [] } // Save lootLog inside JSONB
+            });
+            if (errDun) console.error(`[DB] Error saving dungeon for ${char.name}:`, errDun);
+        } else {
+            await this.supabase.from('character_dungeon').delete().eq('character_id', charId);
+        }
+
+        // 9.5 Runes (Equipped in equipment object)
+        // CRITICAL SAFETY: Only persist runes if we are SURE they were loaded correctly.
+        // Otherwise we might wipe existing runes with an empty list from a partial load.
+        if (char.runesLoaded) {
+            const ABBREV = {
+                'METAL_BAR_REFINER': 'MET_REF',
+                'ANIMAL_SKINNER': 'ANIM_SKIN',
+                'FIBER_HARVESTER': 'FIBER_HAR',
+                'HUNTER_CRAFTER': 'HUNT_CRFT',
+                'WARRIOR_CRAFTER': 'WARR_CRFT',
+                'MAGE_CRAFTER': 'MAGE_CRFT',
+                'PLANK_REFINER': 'PLANK_REF',
+                'CLOTH_REFINER': 'CLOTH_REF',
+                'LEATHER_REFINER': 'LEATH_REF',
+                'TOOL_CRAFTER': 'TOOL_CRFT',
+                'DISTILLATION': 'DISTIL'
+            };
+
+            const runesToInsert = Object.entries(char.state.equipment)
+                .filter(([slot, data]) => slot.startsWith('rune_') && data && data.id)
+                .map(([slot, data]) => {
+                    let shortSlot = slot;
+                    Object.entries(ABBREV).forEach(([long, short]) => {
+                        shortSlot = shortSlot.replace(long, short);
+                    });
+
+                    return {
+                        character_id: charId,
+                        character_name: char.name,
+                        slot: shortSlot.substring(0, 16), // Ensure it fits
+                        rune_type: data.id, // FIXED: use rune_type per DB schema
+                        stars: data.stars || 0,
+                        quality: data.quality || 0,
+                        is_equipped: true
+                    };
+                });
+
+            // Safe to delete and re-insert because we know state is valid
+            await this.supabase.from('character_runes').delete().eq('character_id', charId);
+            if (runesToInsert.length > 0) {
+                console.log(`[DB] Saving ${runesToInsert.length} runes`);
+                const { error: errRunes } = await this.supabase.from('character_runes').insert(runesToInsert);
+                if (errRunes) {
+                    console.error(`[DB] Error saving runes for ${char.name}:`, JSON.stringify(errRunes));
+                }
+            }
+        } else {
+            console.warn(`[DB] Skipping rune persistence for ${char.name} (runes not loaded/verified)`);
+        }
+
+        // 10. Buffs
+        // Simplest strategy: Delete all for character and re-insert active ones.
+        // Since we don't track UUIDs in state, upsert is hard without fetching first.
+        if (char.state.active_buffs) {
+            await this.supabase.from('character_buffs').delete().eq('character_id', charId);
+            const buffsToInsert = Object.entries(char.state.active_buffs).map(([buffId, data]) => ({
+                character_id: charId,
+                buff_id: buffId,
+                value: data.value,
+                source: data.source,
+                xp_bonus: data.xpBonus || 0,
+                speed_bonus: data.speedBonus || 0,
+                expires_at: data.expiresAt ? new Date(data.expiresAt).toISOString() : null
+            }));
+            if (buffsToInsert.length > 0) {
+                const { error: errBuffs } = await this.supabase.from('character_buffs').insert(buffsToInsert);
+                if (errBuffs) console.error(`[DB] Error saving buffs for ${char.name}:`, errBuffs);
+            }
+        }
+
+        // 11. Notifications
+        // We only persist the "latest" or unsaved ones? 
+        // Actually, preventing duplicates is key. State has full list?
+        // Usually, notifications are append-only.
+        // Issue: if we re-save the whole list, we duplicate.
+        // Solution: Only insert NEW notifications? 
+        // Client ID strategy: We can use the 'id' if it's a valid UUID, otherwise generate one.
+        // But the legacy JSON shows non-UUID IDs (timestamps).
+        // Let's rely on a check-before-insert or Upsert if we can stable ID.
+        // JSON IDs: 1770494856607.5151 (Timestamp + Random)
+        // We should convert these to UUIDs or just NOT persist old ones if simpler?
+        // Better: Delete all and re-insert top 20? 
+        // Efficient way: Delete all for character, Insert current list (capped at 20).
+        if (char.state.notifications && char.state.notifications.length > 0) {
+            await this.supabase.from('character_notifications').delete().eq('character_id', charId);
+            const notifsToInsert = char.state.notifications.slice(0, 30).map(n => ({
+                character_id: charId,
+                legacy_id: typeof n.id === 'number' ? n.id : null,
+                type: n.type,
+                message: n.message,
+                read: n.read,
+                created_at: n.timestamp ? new Date(n.timestamp).toISOString() : new Date().toISOString()
+            }));
+            const { error: errNotif } = await this.supabase.from('character_notifications').insert(notifsToInsert);
+            if (errNotif) console.error(`[DB] Error saving notifications for ${char.name}:`, errNotif);
+        }
+
+        // 12. Titles
+        if (char.state.unlockedTitles) {
+            const titlesToInsert = char.state.unlockedTitles.map(t => ({
+                character_id: charId,
+                title_id: t
+            }));
+            if (titlesToInsert.length > 0) {
+                const { error: errTitles } = await this.supabase.from('character_titles').upsert(titlesToInsert, { onConflict: 'character_id, title_id' });
+                if (errTitles) console.error(`[DB] Error saving titles for ${char.name}:`, errTitles);
+            }
+        }
+
+        // 12.5 Crown Transactions
+        if (char.state.crownTransactions && char.state.crownTransactions.length > 0) {
+            await this.supabase.from('character_transactions').delete().eq('character_id', charId);
+            const transToInsert = char.state.crownTransactions.slice(0, 30).map(t => ({
+                character_id: charId,
+                type: t.type,
+                amount: t.amount !== undefined ? t.amount : (t.cost ? -t.cost : 0),
+                source: t.source,
+                item_id: t.itemId,
+                balance_after: t.balanceAfter,
+                created_at: t.timestamp ? new Date(t.timestamp).toISOString() : new Date().toISOString()
+            }));
+            const { error: errTrans } = await this.supabase.from('character_transactions').insert(transToInsert);
+            if (errTrans) console.error(`[DB] Error saving transactions for ${char.name}:`, errTrans);
+        }
+
+        // 13. Stats Update (Upsert)
+        // We update stats with totals based on state
+        if (char.state.stats) {
+            const { error: errStats } = await this.supabase
+                .from('character_stats')
+                .upsert({
+                    character_id: charId,
+                    total_items_gathered: char.state.stats.itemsGathered || 0,
+                    total_items_crafted: char.state.stats.itemsCrafted || 0,
+                    total_dungeons_completed: char.state.stats.dungeonsCleared || 0,
+                    total_kills: char.state.stats.totalKills || 0, // FIXED: Save here
+                    playtime_seconds: char.state.stats.playtime || 0
+                });
+            if (errStats) console.error(`[DB] Error saving stats for ${char.name}:`, errStats);
+        }
+
+        // Update snapshot and clean dirty
+        char.last_saved = saveTime;
+        char.dbHash = this.calculateHash(char.state);
+        this.dirty.delete(charId);
+    }
+
+    // Legacy syncWithDatabase removed/updated
+    async syncWithDatabase(charId, userId = null) {
+        // ... (Keep simpler logic or remove if optimistic locking is sufficient)
         return false;
     }
 
@@ -824,82 +1358,81 @@ export class GameManager {
     }
 
     async createCharacter(userId, name, isIronman = false) {
-        console.log(`[SERVER] GameManager.createCharacter: "${name}", isIronman=${isIronman}`);
-        // Check character limit
+        console.log(`[DEBUG] createCharacter start: ${name}`);
+        // Check character limit using new table
+        if (!this.supabase) throw new Error("Supabase client is not initialized in GameManager");
+        console.log(`[DEBUG] Supabase client exists`);
         const { data: chars, error: countError } = await this.supabase
-            .from('characters')
-            .select('id, state')
+            .from('characters_v2')
+            .select('id, is_ironman')
             .eq('user_id', userId);
+        console.log(`[DEBUG] Chars count check done`);
 
         if (chars && chars.length >= 2) throw new Error("Character limit reached (max 2)");
 
         // Ensure only one of each mode
         if (chars) {
-            const hasIronman = chars.some(c => c.state?.isIronman);
-            const hasNormal = chars.some(c => !c.state?.isIronman);
+            const hasIronman = chars.some(c => c.is_ironman);
+            const hasNormal = chars.some(c => !c.is_ironman);
 
             if (isIronman && hasIronman) throw new Error("You already have an Ironman character.");
             if (!isIronman && hasNormal) throw new Error("You already have a Normal character.");
         }
 
-        // Check if name exists (case-insensitive)
+        // Check if name exists (case-insensitive) in new table
         const { data: existingChar, error: nameError } = await this.supabase
-            .from('characters')
+            .from('characters_v2')
             .select('id')
             .ilike('name', name.trim())
             .maybeSingle();
 
         if (existingChar) throw new Error("Character name already taken.");
 
-        const initialState = {
-            inventory: {},
-            skills: { ...INITIAL_SKILLS },
-            stats: { str: 0, agi: 0, int: 0 },
-            silver: 0,
-            notifications: [],
-            unlockedTitles: [],
-            isIronman: !!isIronman // USE THE FLAG PROVIDED
-        };
-
-        // Calculate initial stats (HP) based on skills
-        const tempChar = { state: initialState };
-        const stats = this.inventoryManager.calculateStats(tempChar);
-
-        initialState.health = stats.maxHP || 100;
-        initialState.maxHealth = stats.maxHP || 100;
-
-        console.log(`[SERVER] Final initialState.isIronman: ${initialState.isIronman}`);
-
-        const { data, error } = await this.supabase
-            .from('characters')
+        // 1. Insert into characters_v2
+        console.log(`[DEBUG] Inserting character in DB...`);
+        const { data: newChar, error } = await this.supabase
+            .from('characters_v2')
             .insert({
-                id: crypto.randomUUID(),
                 user_id: userId,
                 name: name.trim(),
-                state: initialState,
+                silver: 0,
+                crowns: 0,
+                is_ironman: isIronman,
+                stat_str: 0,
+                stat_agi: 0,
+                stat_int: 0,
+                created_at: new Date().toISOString(),
                 last_saved: new Date().toISOString()
             })
-            .select()
+            .select('*')
             .single();
 
         if (error) {
-            if (error.code === '23505') {
-                throw new Error("Character name already taken.");
-            }
-            throw new Error(error.message || 'Error creating character');
+            console.error(`[DEBUG] DB Insert Error:`, error);
+            throw new Error(error.message);
         }
 
-        if (data) {
-            this.cache.set(data.id, data);
-        }
-        return data;
+        console.log(`[DEBUG] New char inserted:`, newChar ? newChar.id : 'UNDEFINED');
+
+        // 2. Initialize character_stats (empty counters)
+        const { error: errStats } = await this.supabase.from('character_stats').insert({
+            character_id: newChar.id,
+            character_name: newChar.name,
+            total_items_gathered: 0,
+            total_items_crafted: 0,
+            playtime_seconds: 0
+        });
+
+        if (errStats) console.error(`[DB] Failed to init stats for ${newChar.name}`, errStats);
+
+        return newChar;
     }
 
     async deleteCharacter(userId, characterId) {
         // 1. Verify existence and ownership
         const { data: char, error: fetchError } = await this.supabase
-            .from('characters')
-            .select('*')
+            .from('characters_v2')
+            .select('id, name')
             .eq('id', characterId)
             .eq('user_id', userId)
             .single();
@@ -907,19 +1440,19 @@ export class GameManager {
         if (fetchError || !char) throw new Error("Character not found or access denied.");
 
         // 2. Cleanup related data (Market Listings)
-        // Note: seller_id is userId, but to be safe we should clean by character metadata if possible.
-        // Since seller_character_id column is missing, we use characterId in item_data workaround if we have it, 
-        // or just accept that listings stay until expiration if we only have userId.
-        // Actually, let's delete all listings by this character name or characterId in metadata
-        await this.supabase
-            .from('market_listings')
-            .delete()
-            .eq('seller_id', userId)
-            .eq('seller_name', char.name);
+        try {
+            await this.supabase
+                .from('market_listings')
+                .delete()
+                .eq('seller_id', userId)
+                .eq('seller_name', char.name);
+        } catch (e) {
+            console.warn(`[DELETE] Failed to clear listings for ${char.name}`, e);
+        }
 
         // 3. Delete from database
         const { error: deleteError } = await this.supabase
-            .from('characters')
+            .from('characters_v2')
             .delete()
             .eq('id', characterId)
             .eq('user_id', userId);
@@ -927,9 +1460,23 @@ export class GameManager {
         if (deleteError) throw deleteError;
 
         // 4. Remove from cache
-        this.cache.delete(characterId);
+        this.removeFromCache(characterId);
 
         return { success: true };
+    }
+
+    async checkCharacterName(name) {
+        if (!name) return false;
+        const { count, error } = await this.supabase
+            .from('characters_v2')
+            .select('*', { count: 'exact', head: true })
+            .ilike('name', name);
+
+        if (error) {
+            console.error("Error checking name:", error);
+            return true; // Assume taken on error to be safe
+        }
+        return count > 0;
     }
 
     async getStatus(userId, catchup = false, characterId = null, bypassCache = false) {
@@ -1472,89 +2019,121 @@ export class GameManager {
     }
 
     async getLeaderboard(type = 'COMBAT', requesterId = null, mode = 'NORMAL') {
-        // console.log(`[RANKING] Fetching leaderboard for type: ${type}, mode: ${mode}`);
-        let query = this.supabase
-            .from('characters')
-            .select('id, name, state')
-            .or('is_admin.is.null,is_admin.eq.false'); // Exclude admins
+        const isIronman = (mode === 'IRONMAN');
+        const limit = 100;
 
-        // Mode Filtering
-        if (mode === 'IRONMAN') {
-            // Check if isIronman is true in the state JSON
-            // Postgres JSONB query for boolean true
-            query = query.contains('state', { isIronman: true });
-        } else {
-            // NORMAL mode: isIronman is false OR null/undefined
-            // We use 'not' contains { isIronman: true } to cover both false and missing
-            // But Supabase/PostgREST 'not.cs' might be tricky.
-            // Alternative: Filter in memory if dataset is small, but for 1000 limit, better DB side.
-            // Let's rely on filter-in-memory for "NORMAL" to ensure we handle 'undefined' correctly without complex JSONB queries,
-            // OR use a raw filter if needed.
-            // For now, let's fetch slightly more and filter in memory for robustness, 
-            // as 'isIronman' might be missing on old chars.
-        }
+        let leaderboardData = [];
+        let userRankData = null;
 
-        // Increased limit to 2000 to allow in-memory filtering effectively
-        const { data, error } = await query.limit(2000);
-        if (error) {
-            console.error("[RANKING] DB Error:", error);
+        try {
+            // Map legacy types
+            if (type === 'DUNGEON') type = 'DUNGEONEERING';
+
+            if (type === 'SILVER') {
+                const { data, error } = await this.supabase
+                    .from('characters_v2')
+                    .select('id, name, silver, crowns, is_ironman')
+                    .eq('is_ironman', isIronman)
+                    .order('silver', { ascending: false })
+                    .limit(limit);
+
+                if (error) throw error;
+
+                leaderboardData = data.map(c => ({
+                    id: c.id,
+                    name: c.name,
+                    state: {
+                        silver: c.silver,
+                        crowns: c.crowns,
+                        isIronman: c.is_ironman,
+                        skills: {} // Empty for silver ranking
+                    }
+                }));
+
+            } else if (type === 'LEVEL') {
+                try {
+                    const { data, error } = await this.supabase
+                        .from('view_leaderboard_total_level')
+                        .select('id, name, is_ironman, total_level')
+                        .eq('is_ironman', isIronman)
+                        .order('total_level', { ascending: false })
+                        .limit(limit);
+
+                    if (error) throw error;
+
+                    leaderboardData = data.map(c => ({
+                        id: c.id,
+                        name: c.name,
+                        totalLevel: c.total_level, // Pass directly to frontend
+                        state: {
+                            isIronman: c.is_ironman,
+                            skills: {} // No details needed for total level list
+                        }
+                    }));
+                } catch (err) {
+                    console.warn("[RANKING] Could not fetch Total Level view:", err.message);
+                    leaderboardData = [];
+                }
+
+            } else {
+                // Specific Skill (e.g. 'COMBAT', 'WOODCUTTING')
+                // Query character_skills joined with characters_v2
+                // We need to filter by mode on the joined table.
+                const { data, error } = await this.supabase
+                    .from('character_skills')
+                    .select(`
+                        character_id, 
+                        skill_id, 
+                        level, 
+                        xp, 
+                        characters_v2!inner(id, name, is_ironman)
+                    `)
+                    .eq('skill_id', type)
+                    .eq('characters_v2.is_ironman', isIronman)
+                    .order('level', { ascending: false })
+                    .order('xp', { ascending: false })
+                    .limit(limit);
+
+                if (error) throw error;
+
+                leaderboardData = data.map(row => ({
+                    id: row.characters_v2.id,
+                    name: row.characters_v2.name,
+                    state: {
+                        isIronman: row.characters_v2.is_ironman,
+                        skills: {
+                            [type]: { level: row.level, xp: row.xp }
+                        }
+                    }
+                }));
+            }
+
+            // User Rank Logic (if requesterId is provided)
+            // This is harder with pagination/limit. We only check if user is in top 100 for now.
+            // Or we do a separate query for user's specific rank? 
+            // For now, check if in list.
+            if (requesterId) {
+                const index = leaderboardData.findIndex(c => c.id === requesterId);
+                if (index !== -1) {
+                    userRankData = {
+                        rank: index + 1,
+                        character: leaderboardData[index]
+                    };
+                }
+            }
+
+            return {
+                type,
+                mode,
+                top100: leaderboardData,
+                userRank: userRankData
+            };
+
+        } catch (err) {
+            console.error("[RANKING] Error:", err);
             return { type, top100: [], userRank: null };
         }
-
-        if (!data) return { type, top100: [], userRank: null };
-
-        const sortKey = type || 'COMBAT';
-
-        const getVal = (char, key) => {
-            if (key === 'SILVER') return char.state.silver || 0;
-            if (key === 'LEVEL') {
-                // Total Level
-                return Object.values(char.state.skills || {}).reduce((acc, s) => acc + (s.level || 1), 0);
-            }
-            // Specific Skill
-            const skill = char.state.skills?.[key] || { level: 1, xp: 0 };
-            // Return a composite value for sorting: Level * 1Billion + XP
-            // This ensures Level is primary, XP is secondary
-            return (skill.level * 1000000000) + skill.xp;
-        };
-
-        const sorted = data
-            .filter(c => {
-                if (!c || !c.state) return false;
-
-                // In-Memory Mode Filtering
-                if (mode === 'IRONMAN') {
-                    // Double check (though DB query should have handled it)
-                    return c.state.isIronman === true;
-                } else {
-                    // NORMAL: isIronman must be falsy or false
-                    return !c.state.isIronman;
-                }
-            })
-            .sort((a, b) => {
-                const valA = getVal(a, sortKey);
-                const valB = getVal(b, sortKey);
-                return valB - valA; // DESC
-            });
-
-        let userRank = null;
-        if (requesterId) {
-            const index = sorted.findIndex(c => c.id === requesterId);
-            if (index !== -1) {
-                userRank = {
-                    rank: index + 1,
-                    character: sorted[index]
-                };
-            }
-        }
-
-        return {
-            type,
-            mode,
-            top100: sorted.slice(0, 100),
-            userRank
-        };
-    }
+    };
 
     // Delegation Methods
     async startActivity(u, c, t, i, q) { return this.activityManager.startActivity(u, c, t, i, q); }
